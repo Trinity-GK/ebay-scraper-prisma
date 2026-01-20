@@ -1,0 +1,319 @@
+generator client {
+  provider               = "prisma-client"
+  output                 = "../generated/prisma"
+  generatedFileExtension = "ts"
+  importFileExtension    = "ts"
+  moduleFormat           = "esm"
+  runtime                = "nodejs"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// Dynamic tier for seller monitoring priority
+model TierConfig {
+  id          String  @id @default(cuid())
+  name        String  @unique // e.g., "tier1", "tier2", "tier3"
+  displayName String // Display name (e.g., "Tier 1")
+  description String? // Description text
+  color       String  @default("#6366f1") // Hex color for UI
+  icon        String  @default("i-lucide-star") // Icon class
+  priority    Int     @default(0) // Lower = higher priority (scraped first)
+
+  // Night mode time window (HH:mm format, in JST)
+  nightModeStart String @default("00:30") // When night mode starts (JST)
+  nightModeEnd   String @default("05:30") // When night mode ends (JST)
+
+  // Scraping intervals (in minutes)
+  dayInterval   Int @default(10) // Interval during day mode
+  nightInterval Int @default(60) // Interval during night mode
+
+  // Calculated optimal cron interval (GCD of day and night intervals)
+  cronInterval Int @default(10) // Interval for external cron job
+
+  // External cron job tracking
+  externalCronJobId String? // ID from cron-job.org or QStash
+  cronJobService    String? // "qstash" | "cronjob" - which service manages this tier's cron
+
+  // Tracking
+  lastScrapedAt DateTime? // Last time this tier was scraped
+  isActive      Boolean   @default(true)
+  createdAt     DateTime  @default(now())
+  updatedAt     DateTime  @updatedAt
+
+  // Relations
+  sellers Seller[]
+
+  @@index([priority])
+  @@index([isActive])
+}
+
+// Legacy tier enum - kept for backward compatibility during migration
+enum Tier {
+  TIER_1
+  TIER_2
+  TIER_3
+}
+
+// Item status for tracking listing state
+enum ItemStatus {
+  ACTIVE
+  DISAPPEARED
+  SOLD
+  UNKNOWN
+}
+
+// Seller monitoring configuration
+model Seller {
+  id            String     @id @default(cuid())
+  username      String     @unique // eBay seller username (_ssn)
+  storeName     String? // Optional display name
+  sellerId      String? // eBay internal seller ID if available
+  tier          Tier       @default(TIER_2) // Legacy field
+  tierConfigId  String? // New dynamic tier reference
+  minPrice      Float? // Price filter: minimum price
+  maxPrice      Float? // Price filter: maximum price
+  isActive      Boolean    @default(true)
+  lastScrapedAt DateTime?
+  createdAt     DateTime   @default(now())
+  updatedAt     DateTime   @updatedAt
+
+  // Relations
+  items      Item[]
+  snapshots  Snapshot[]
+  soldItems  SoldItem[]
+  tierConfig TierConfig? @relation(fields: [tierConfigId], references: [id])
+
+  @@index([tier])
+  @@index([tierConfigId])
+  @@index([isActive])
+}
+
+// Item tracked from seller listings
+model Item {
+  id            String     @id @default(cuid())
+  itemId        String // eBay item ID
+  sellerId      String
+  title         String
+  price         Float
+  currency      String     @default("JPY")
+  images        String[] // Array of image URLs
+  status        ItemStatus @default(ACTIVE)
+  listingUrl    String?
+  condition     String?
+  firstSeenAt   DateTime   @default(now())
+  lastSeenAt    DateTime   @default(now())
+  disappearedAt DateTime?
+  createdAt     DateTime   @default(now())
+  updatedAt     DateTime   @updatedAt
+
+  // Relations
+  seller   Seller    @relation(fields: [sellerId], references: [id], onDelete: Cascade)
+  soldItem SoldItem?
+
+  @@unique([itemId, sellerId])
+  @@index([sellerId])
+  @@index([status])
+  @@index([disappearedAt])
+}
+
+// Snapshot for comparing item lists between scrapes
+model Snapshot {
+  id        String   @id @default(cuid())
+  sellerId  String
+  itemIds   String[] // Array of item IDs in this snapshot
+  itemCount Int
+  createdAt DateTime @default(now())
+
+  // Relations
+  seller Seller @relation(fields: [sellerId], references: [id], onDelete: Cascade)
+
+  @@index([sellerId])
+  @@index([createdAt])
+}
+
+// Confirmed sold items
+model SoldItem {
+  id            String    @id @default(cuid())
+  itemId        String    @unique
+  ebayItemId    String // Original eBay item ID
+  sellerId      String
+  sellerName    String // Denormalized for quick access
+  title         String
+  soldPrice     Float
+  originalPrice Float?
+  currency      String    @default("JPY")
+  images        String[]
+  listingUrl    String
+  soldAt        DateTime  @default(now())
+  detectedAt    DateTime  @default(now())
+  notifiedAt    DateTime?
+
+  // Quantity tracking
+  soldCount         Int?   // Number of units sold (from X_SOLD_SIGNAL or sold quantity)
+  quantityAvailable Int?   // How many were available when listing ended (0 = sold out)
+
+  // B-Scraping confirmation data
+  confirmationMethod String? // "browse_api" | "product_research"
+  buyerCountry       String?
+
+  createdAt DateTime @default(now())
+
+  // Relations
+  seller Seller @relation(fields: [sellerId], references: [id], onDelete: Cascade)
+  item   Item   @relation(fields: [itemId], references: [id])
+
+  @@index([sellerId])
+  @@index([soldAt])
+  @@index([detectedAt])
+}
+
+// User saved stock items (max 300)
+model StockItem {
+  id         String   @id @default(cuid())
+  ebayItemId String // eBay item ID
+  sellerName String
+  title      String
+  price      Float
+  currency   String   @default("JPY")
+  images     String[]
+  listingUrl String
+  notes      String?
+  addedAt    DateTime @default(now())
+
+  @@unique([ebayItemId])
+  @@index([sellerName])
+  @@index([addedAt])
+}
+
+// eBay Device for API authentication (supports multiple devices for rotation)
+model Device {
+  id                   String    @id @default(cuid())
+  name                 String // Display name for the device
+  deviceId             String    @unique // eBay device ID
+  clientId             String    @default("eBayInc52-907e-4b8a-ba0c-707469bb4d5")
+  hmacKey              String // HMAC key for signing requests
+  hmacAlgorithm        String    @default("HMACSHA512")
+  hmacKeyExpiresInDays Int       @default(365)
+  registrationDate     DateTime  @default(now())
+  fourPP               String // 4PP identifier
+  guid                 String // Device GUID
+
+  // Status tracking
+  isActive      Boolean   @default(true)
+  lastUsedAt    DateTime?
+  lastError     String?
+  lastErrorAt   DateTime?
+  requestCount  Int       @default(0)
+  errorCount    Int       @default(0)
+
+  // Priority for rotation (lower = higher priority)
+  priority      Int       @default(0)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([isActive])
+  @@index([priority])
+}
+
+// Application settings (single row table)
+model Settings {
+  id String @id @default("singleton")
+
+  // Setup wizard completion flag
+  setupCompleted Boolean @default(false)
+
+  // Notification settings - Slack
+  slackWebhookUrl String?
+  slackEnabled    Boolean @default(false)
+
+  // Notification settings - LINE
+  lineNotifyToken String?
+  lineEnabled     Boolean @default(false)
+
+  // Proxy settings
+  proxyUrl      String?
+  proxyUsername String?
+  proxyPassword String?
+  proxyEnabled  Boolean @default(false)
+
+  // Rate limiting
+  dailyApiCalls        Int       @default(0)
+  dailyApiCallsResetAt DateTime?
+  maxDailyApiCalls     Int       @default(5000)
+
+  // Scraping settings
+  nightModeStart String @default("00:30") // HH:mm format
+  nightModeEnd   String @default("05:30") // HH:mm format
+
+  // External cron service settings
+  cronService       String? // "qstash" | "cronjob" | null (manual)
+  qstashToken       String? // Upstash QStash API token
+  qstashSigningKey  String? // QStash signing key for webhook verification
+  cronJobOrgApiKey  String? // cron-job.org API key
+  cronCallbackUrl   String? // Base URL for cron callbacks (e.g., https://myapp.vercel.app)
+
+  updatedAt DateTime @updatedAt
+}
+
+// Scrape job history for debugging and monitoring
+model ScrapeJob {
+  id           String    @id @default(cuid())
+  tier         Tier
+  sellerId     String? // null for tier-wide jobs
+  status       String // "pending" | "running" | "completed" | "failed"
+  itemsScraped Int       @default(0)
+  newItems     Int       @default(0)
+  disappeared  Int       @default(0)
+  confirmed    Int       @default(0) // Items confirmed as sold
+  errorMessage String?
+  startedAt    DateTime  @default(now())
+  completedAt  DateTime?
+
+  @@index([tier])
+  @@index([status])
+  @@index([startedAt])
+}
+
+// Cron execution tracking - keyed by external schedule ID
+// Schedule details are fetched from external services (QStash/cron-job.org)
+model CronExecution {
+  id         String @id @default(cuid())
+  externalId String @unique // ID from external service (QStash schedule ID or cron-job.org job ID)
+  service    String // "qstash" | "cronjob"
+
+  // Execution tracking (local only - schedule details come from external service)
+  lastRunAt  DateTime?
+  lastStatus String? // "success" | "failed"
+  lastError  String?
+  runCount   Int      @default(0)
+  failCount  Int      @default(0)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([service])
+}
+
+// Cached cron job data from external services
+// Used when API rate limits are hit (cron-job.org has 100 requests/day free tier)
+model CronJobCache {
+  id        String  @id // External job ID (e.g., "12345" for cron-job.org, "sched_xxx" for QStash)
+  service   String  // "qstash" | "cronjob"
+  name      String
+  cron      String  // Cron expression
+  url       String
+  enabled   Boolean @default(true)
+
+  // Last known execution info from external service
+  lastExecution DateTime?
+  lastStatus    Int? // 0 = success for cron-job.org
+
+  cachedAt  DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([service])
+}

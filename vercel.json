@@ -1,0 +1,25 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "crons": [
+    {
+      "path": "/api/cron/tier1-day",
+      "schedule": "*/2 6-23 * * *"
+    },
+    {
+      "path": "/api/cron/tier1-night",
+      "schedule": "0 0-5 * * *"
+    },
+    {
+      "path": "/api/cron/tier2-day",
+      "schedule": "*/10 6-23 * * *"
+    },
+    {
+      "path": "/api/cron/tier2-night",
+      "schedule": "0 0-5 * * *"
+    },
+    {
+      "path": "/api/cron/tier3",
+      "schedule": "0 */2 * * *"
+    }
+  ]
+}
